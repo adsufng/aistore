@@ -300,6 +300,10 @@ func (t *target) getObjS3(w http.ResponseWriter, r *http.Request, items []string
 	if errN != nil {
 		return
 	}
+	if dpq.has(s3.QparamVersionID) {
+		s3.WriteErr(w, r, s3.ErrGetVersion(dpq.get(s3.QparamVersionID)))
+		return
+	}
 	if dpq.has(s3.QparamMptPartNo) {
 		if cmn.Rom.V(5, cos.ModS3) {
 			nlog.Infoln("getMptPart", bck.String(), objName, dpq.m)

@@ -157,6 +157,15 @@ func ParseCopyObjSrc(src string) (bucket, object, versionID string, err error) {
 	return bucket, object, versionID, nil
 }
 
+func ErrGetVersion(versionID string) ErrInfo {
+	if versionID == "" {
+		err := fmt.Errorf("empty %s", QparamVersionID)
+		return ErrInfo{Err: err, Status: http.StatusBadRequest, Code: ErrCodeInvalidArgument}
+	}
+	err := fmt.Errorf("GetObject with %s is not supported", QparamVersionID)
+	return ErrInfo{Err: err, Status: http.StatusNotImplemented, Code: ErrCodeNotImplemented}
+}
+
 // copying a given object version is not supported
 func ErrCopyVersion(versionID string) ErrInfo {
 	err := fmt.Errorf("%s with %s=%s is not supported", cos.S3HdrObjSrc, QparamVersionID, versionID)

@@ -671,6 +671,75 @@ func TestMossScan_DecodeMatchesTargetTopLevelIn(t *testing.T) {
 }
 
 //
+// S3 object reads
+//
+
+func TestS3GetObjectVersionID(t *testing.T) {
+	const data = "latest object contents"
+	lom := core.AllocLOM(t.Name())
+	defer core.FreeLOM(lom)
+	tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+	tassert.CheckFatal(t, mockTarget.PutObject(lom, &core.PutParams{
+		Reader:  cos.NewByteReader([]byte(data)),
+		WorkTag: fs.WorkfilePut,
+		Atime:   time.Now(),
+		Size:    int64(len(data)),
+		OWT:     cmn.OwtPut,
+	}))
+	defer mockTarget.DeleteObject(lom, false /*evict*/)
+
+	p := newTestProxy(t, false /*requestAuthConfigured*/)
+	p.startup.cluster.Store(1)
+	p.smm = memsys.ByteMM()
+	p.owner.bmd = mockTarget.owner.bmd
+	smap := p.owner.smap.get().clone()
+	smap.addTarget(newTestSnode(t))
+	p.owner.smap.put(smap)
+
+	get := func(handler http.HandlerFunc, url string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, url, http.NoBody)
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
+		w := httptest.NewRecorder()
+		handler(w, r)
+		return w
+	}
+	path := apc.URLPathS3.Join(testBucket, lom.ObjName)
+	w := get(p.s3Handler, path)
+	if w.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("plain GET at proxy: got %d %q, want 307", w.Code, w.Body.String())
+	}
+	w = get(mockTarget.s3Handler, w.Header().Get(cos.HdrLocation))
+	if w.Code != http.StatusOK || w.Body.String() != data {
+		t.Fatalf("plain GET at target: got %d %q", w.Code, w.Body.String())
+	}
+
+	for name, handler := range map[string]http.HandlerFunc{"proxy": p.s3Handler, "target": mockTarget.s3Handler} {
+		for _, test := range []struct {
+			query  string
+			status int
+			code   string
+		}{
+			{"?versionId=older", http.StatusNotImplemented, s3.ErrCodeNotImplemented},
+			{"?partNumber=1&versionId=older", http.StatusNotImplemented, s3.ErrCodeNotImplemented},
+			{"?versionId=", http.StatusBadRequest, s3.ErrCodeInvalidArgument},
+			{"?versionId", http.StatusBadRequest, s3.ErrCodeInvalidArgument},
+		} {
+			t.Run(name+"/"+test.query, func(t *testing.T) {
+				w := get(handler, path+test.query)
+				if w.Code != test.status {
+					t.Fatalf("got %d %q, want %d", w.Code, w.Body.String(), test.status)
+				}
+				var serr s3.Error
+				tassert.CheckFatal(t, xml.Unmarshal(w.Body.Bytes(), &serr))
+				if serr.Code != test.code {
+					t.Fatalf("got S3 error %q, want %q", serr.Code, test.code)
+				}
+			})
+		}
+	}
+}
+
+//
 // reverse proxy
 //
 

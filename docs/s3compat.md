@@ -349,6 +349,8 @@ ais get ais://demo/obj output.txt
 ais object show ais://demo/obj
 ```
 
+`GetObject` does not support reading a specific version. A request with `?versionId=...` returns HTTP 501 (`NotImplemented`). An empty `versionId` returns HTTP 400 (`InvalidArgument`).
+
 ### Conditional writes
 
 AIStore forwards `If-Match` and `If-None-Match` on PUT and multipart completion to Amazon S3, S3-compatible endpoints, and OCI. The remote store evaluates the conditions. For a custom S3 endpoint, enforcement depends on that endpoint's support for conditional writes.

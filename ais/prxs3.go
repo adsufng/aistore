@@ -645,6 +645,10 @@ func (p *proxy) getObjS3(w http.ResponseWriter, r *http.Request, items []string,
 	if errN != nil {
 		return
 	}
+	if q.Has(s3.QparamVersionID) {
+		s3.WriteErr(w, r, s3.ErrGetVersion(q.Get(s3.QparamVersionID)))
+		return
+	}
 
 	smap := p.owner.smap.get()
 	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
