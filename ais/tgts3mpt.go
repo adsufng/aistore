@@ -345,6 +345,9 @@ func (t *target) getPartMptS3(w http.ResponseWriter, r *http.Request, bck *meta.
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
+	if isConditionalS3Get(r, dpq) && !checkS3GetConditions(w, r, lom) {
+		return
+	}
 	// load chunk manifest and find out the part num's offset & size
 	if err := manifest.LoadCompleted(lom); err != nil {
 		s3.WriteErr(w, r, s3.ErrInfo{Err: err})

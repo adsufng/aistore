@@ -64,6 +64,10 @@ func (t *target) getBlob(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *
 	if err := msg.FromHeader(r.Header); err != nil {
 		return true, http.StatusBadRequest, err
 	}
+	if isConditionalS3Get(r, dpq) {
+		// Evaluate the ETag of the GET itself before streaming any bytes.
+		return false, 0, nil
+	}
 	// apc.QparamLatestVer via api.GetArgs or bck.VersionConf().ValidateWarmGet
 	msg.LatestVer = _validateWarmGet(lom, dpq.latestVer)
 

@@ -866,6 +866,10 @@ do: // retry uplock or ec-recovery, the latter only once
 
 	// read locally and stream back
 fin:
+	// Check the selected version under the read lock, before processing Range.
+	if isConditionalS3Get(goi.req, goi.dpq) && !checkS3GetConditions(goi.w, goi.req, goi.lom) {
+		return 0, nil
+	}
 	var fqn string
 	fqn, ecode, err = goi.txfini()
 	if err == nil {
@@ -937,6 +941,21 @@ func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (int, error) {
 	// get remote reader (compare w/ t.GetCold)
 	goi.rget = true
 	res, stopFirst := goi.coldReader(bp)
+	stream := goi.isStreamingColdGet()
+	if res.Err == nil && isConditionalS3Get(goi.req, goi.dpq) {
+		if _, ok := goi.lom.GetCustomKey(cmn.ETag); !ok {
+			// A locally derived ETag needs the completed object.
+			stream = false
+		} else if !checkS3GetConditions(goi.w, goi.req, goi.lom) {
+			if stopFirst != nil {
+				stopFirst()
+			}
+			cmn.CloseRemote(res.R, goi.lom, 4, cos.ModAIS)
+			goi.lom.Unlock(true)
+			goi.unlocked = true
+			return 0, nil
+		}
+	}
 	if stopFirst != nil {
 		defer stopFirst()
 		if res.Err == nil {
@@ -972,7 +991,7 @@ func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (int, error) {
 	}
 	goi.cold = true
 
-	if goi.isStreamingColdGet() {
+	if stream {
 		err := goi.coldStream(&res)
 		goi.unlocked = true
 		return 0, err

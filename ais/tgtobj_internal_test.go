@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -705,6 +706,90 @@ func testOversizedMergedCustomMD(t *testing.T, method string) {
 	tassert.Fatalf(t, md["key"] == "a" && len(md["new"]) == 100, "unexpected custom metadata after replacing merge: %v", md)
 }
 
+func TestS3GetPreconditions(t *testing.T) {
+	const data = "conditional GET payload"
+	lom := core.AllocLOM("s3-get-" + cos.GenUUID())
+	defer core.FreeLOM(lom)
+	tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+	lom.SetCustomKey(cmn.ETag, "current")
+	poi := &putOI{
+		t: mockTarget, lom: lom, atime: time.Now().UnixNano(), config: cmn.GCO.Get(),
+		r: readers.NewBytes([]byte(data)), size: int64(len(data)), workFQN: lom.GenFQN(fs.WorkCT, fs.WorkfilePut),
+	}
+	_, err := poi.putObject()
+	tassert.CheckFatal(t, err)
+	defer lom.RemoveMain()
+
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		status int
+	}{
+		{"unconditional", nil, http.StatusOK},
+		{"match", http.Header{cos.HdrIfMatch: {`"current"`}}, http.StatusOK},
+		{"stale", http.Header{cos.HdrIfMatch: {`"stale"`}}, http.StatusPreconditionFailed},
+		{"unchanged", http.Header{cos.HdrIfNoneMatch: {`"current"`}}, http.StatusNotModified},
+		{"changed", http.Header{cos.HdrIfNoneMatch: {`"stale"`}}, http.StatusOK},
+		{"wildcard", http.Header{cos.HdrIfMatch: {"*"}}, http.StatusOK},
+		{"exists", http.Header{cos.HdrIfNoneMatch: {"*"}}, http.StatusNotModified},
+		{"weak-match", http.Header{cos.HdrIfMatch: {`W/"current"`}}, http.StatusPreconditionFailed},
+		{"weak-none", http.Header{cos.HdrIfNoneMatch: {`W/"current"`}}, http.StatusNotModified},
+		{"list", http.Header{cos.HdrIfMatch: {`"old,tag", "current"`}}, http.StatusOK},
+		{"repeated", http.Header{cos.HdrIfNoneMatch: {`"old"`, "current"}}, http.StatusNotModified},
+		{"precedence", http.Header{cos.HdrIfMatch: {`"stale"`}, cos.HdrIfNoneMatch: {"*"}}, http.StatusPreconditionFailed},
+		{"range", http.Header{cos.HdrIfMatch: {"current"}, cos.HdrRange: {"bytes=0-2"}}, http.StatusPartialContent},
+		{"stale-range", http.Header{cos.HdrIfMatch: {`"stale"`}, cos.HdrRange: {"bytes=0-2"}}, http.StatusPreconditionFailed},
+		{"unchanged-range", http.Header{cos.HdrIfNoneMatch: {`"current"`}, cos.HdrRange: {"bytes=99-"}}, http.StatusNotModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, apc.URLPathS3.Join(testBucket, lom.ObjName), http.NoBody)
+			r.Header = tc.header
+			w := httptest.NewRecorder()
+			mockTarget.getObjS3(w, r, []string{testBucket, lom.ObjName}, &dpq{isS3: true})
+			tassert.Fatalf(t, w.Code == tc.status, "expected %d, got %d, body %q", tc.status, w.Code, w.Body.String())
+			if w.Code != http.StatusPreconditionFailed {
+				tassert.Errorf(t, w.Header().Get(cos.HdrETag) == `"current"`, "unexpected ETag %q", w.Header().Get(cos.HdrETag))
+			}
+			switch w.Code {
+			case http.StatusPreconditionFailed:
+				var response s3.Error
+				tassert.CheckFatal(t, xml.Unmarshal(w.Body.Bytes(), &response))
+				tassert.Errorf(t, response.Code == s3.ErrCodePreconditionFailed, "unexpected error code %q", response.Code)
+			case http.StatusNotModified:
+				tassert.Errorf(t, w.Body.Len() == 0 && w.Header().Get(cos.HdrContentRange) == "", "unexpected 304 response %v", w)
+			case http.StatusPartialContent:
+				tassert.Errorf(t, w.Body.String() == data[:3], "unexpected range %q", w.Body.String())
+			case http.StatusOK:
+				tassert.Errorf(t, w.Body.String() == data, "unexpected payload %q", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestS3GetPartPreconditions(t *testing.T) {
+	const data = "abcdefgh"
+	lom := core.AllocLOM("s3-part-" + cos.GenUUID())
+	defer core.FreeLOM(lom)
+	tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+	lom.SetCustomKey(cmn.ETag, "whole-2")
+	poi := &putOI{t: mockTarget, lom: lom, r: readers.NewBytes([]byte(data)), size: int64(len(data)), config: cmn.GCO.Get()}
+	_, err := poi.chunk(4)
+	tassert.CheckFatal(t, err)
+	defer mockTarget.DeleteObject(lom, false)
+
+	query := &dpq{isS3: true, m: cos.StrKVs{s3.QparamMptPartNo: "2"}}
+	r := httptest.NewRequest(http.MethodGet, apc.URLPathS3.Join(testBucket, lom.ObjName)+"?partNumber=2", http.NoBody)
+	r.Header.Set(cos.HdrIfNoneMatch, `"whole-2"`)
+	w := httptest.NewRecorder()
+	mockTarget.getObjS3(w, r, []string{testBucket, lom.ObjName}, query)
+	tassert.Errorf(t, w.Code == http.StatusNotModified && w.Body.Len() == 0, "got %d, body %q", w.Code, w.Body.String())
+
+	r.Header.Set(cos.HdrIfNoneMatch, `"old"`)
+	w = httptest.NewRecorder()
+	mockTarget.getObjS3(w, r, []string{testBucket, lom.ObjName}, query)
+	tassert.Errorf(t, w.Code == http.StatusOK && w.Body.String() == data[4:], "got %d, body %q", w.Code, w.Body.String())
+}
+
 func TestS3UserMetadataRejectsOversizedMergedCustomMD(t *testing.T) {
 	lom := core.AllocLOM("s3-custom-md-limit")
 	defer core.FreeLOM(lom)
@@ -896,6 +981,7 @@ type coldGetResetBackend struct {
 	oldBMD      *bucketMD
 	oldBackends backends
 	objName     string
+	etag        string
 	calls       int
 }
 
@@ -916,7 +1002,51 @@ func (bp *coldGetResetBackend) GetObjReader(_ context.Context, lom *core.LOM, _,
 		lom.Lsize(true) != 0 || lom.VersionPtr() != nil || lom.GetCustomMD() != nil {
 		return core.GetReaderResult{Err: fmt.Errorf("cold GET retained stale metadata for %q", bp.objName), ErrCode: http.StatusInternalServerError}
 	}
+	if bp.etag != "" {
+		lom.SetCustomKey(cmn.ETag, bp.etag)
+	}
 	return core.GetReaderResult{R: io.NopCloser(strings.NewReader(coldGetResetContent)), Size: int64(len(coldGetResetContent))}
+}
+
+func TestS3ColdGetPreconditions(t *testing.T) {
+	bp := &coldGetResetBackend{oldBMD: mockTarget.owner.bmd.get(), oldBackends: mockTarget.bps}
+	t.Cleanup(bp.restore)
+	mockTarget.bps = backends{apc.AIS: bp}
+	bck := meta.NewBck("s3-cold-"+cos.GenUUID(), apc.AIS, cmn.Ns{UUID: "remote"})
+	bmd := bp.oldBMD.clone()
+	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumMD5}, Features: feat.StreamingColdGET})
+	mockTarget.owner.bmd.put(bmd)
+	for _, err := range fs.CreateBucket(bck.Bucket(), false /*nilbmd*/) {
+		tassert.CheckFatal(t, err)
+	}
+
+	cksum, err := cos.ChecksumBytes([]byte(coldGetResetContent), cos.ChecksumMD5)
+	tassert.CheckFatal(t, err)
+	for _, tc := range []struct {
+		name, remoteETag, wantETag string
+	}{
+		{"remote", "a,b-2", `"a,b-2"`},
+		{"derived", "", cmn.QuoteETag(cksum.Val())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp.objName, bp.etag = tc.name, tc.remoteETag
+			lom := &core.LOM{ObjName: tc.name}
+			tassert.CheckFatal(t, lom.InitBck(bck))
+			r := httptest.NewRequest(http.MethodGet, apc.URLPathS3.Join(bck.Name, tc.name), http.NoBody)
+			r.Header.Set(cos.HdrIfNoneMatch, tc.wantETag)
+			if tc.remoteETag != "" {
+				r.Header.Set(apc.HdrBlobDownload, "true")
+			}
+			w := httptest.NewRecorder()
+			mockTarget.getObjS3(w, r, []string{bck.Name, tc.name}, &dpq{isS3: true})
+			tassert.Errorf(t, w.Code == http.StatusNotModified && w.Body.Len() == 0, "got %d, body %q", w.Code, w.Body.String())
+			tassert.Errorf(t, w.Header().Get(cos.HdrETag) == tc.wantETag, "unexpected ETag %q", w.Header().Get(cos.HdrETag))
+			tassert.Fatalf(t, lom.IsLocked() == apc.LockNone, "cold GET leaked the object lock")
+			if tc.remoteETag != "" {
+				tassert.Errorf(t, os.IsNotExist(cos.Stat(lom.FQN)), "unexpected cache fill for matching remote ETag")
+			}
+		})
+	}
 }
 
 func TestGetObjectColdMissReset(t *testing.T) {

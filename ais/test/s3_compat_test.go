@@ -1083,7 +1083,26 @@ func TestS3ETag(t *testing.T) {
 			tassert.CheckFatal(t, err)
 			tassert.Errorf(t, aws.ToString(head.ETag) == *out.ETag, "completed ETag differs from remote HEAD")
 		}
-		got, err := client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+		for _, tc := range []struct {
+			match, none *string
+			status      int
+		}{
+			{aws.String(`"stale"`), nil, http.StatusPreconditionFailed},
+			{nil, out.ETag, http.StatusNotModified},
+		} {
+			got, err := client.GetObject(t.Context(), &s3.GetObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName), IfMatch: tc.match, IfNoneMatch: tc.none,
+			})
+			if err == nil {
+				cos.Close(got.Body)
+			}
+			var httpErr *smithyhttp.ResponseError
+			tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == tc.status,
+				"conditional GET expected HTTP %d, got %v", tc.status, err)
+		}
+		got, err := client.GetObject(t.Context(), &s3.GetObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName), IfMatch: out.ETag,
+		})
 		tassert.CheckFatal(t, err)
 		actual, err := io.ReadAll(got.Body)
 		cos.Close(got.Body)

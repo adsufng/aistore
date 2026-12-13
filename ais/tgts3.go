@@ -331,6 +331,57 @@ func (t *target) getObjS3(w http.ResponseWriter, r *http.Request, items []string
 	}
 }
 
+func isConditionalS3Get(r *http.Request, dpq *dpq) bool {
+	return dpq.isS3 && (len(r.Header[cos.HdrIfMatch]) != 0 || len(r.Header[cos.HdrIfNoneMatch]) != 0)
+}
+
+// return false after writing the response for an unmet GET precondition
+func checkS3GetConditions(w http.ResponseWriter, r *http.Request, lom *core.LOM) bool {
+	etag := lom.ETag(time.Time{}, true /*allow syscall*/)
+	if match := r.Header[cos.HdrIfMatch]; len(match) != 0 && !matchS3ETag(match, etag, false /*weak*/) {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errors.New("If-Match precondition failed"), Status: http.StatusPreconditionFailed})
+		return false
+	}
+	if matchS3ETag(r.Header[cos.HdrIfNoneMatch], etag, true /*weak*/) {
+		if etag != "" {
+			w.Header().Set(cos.HdrETag, cmn.QuoteETag(etag))
+		}
+		w.WriteHeader(http.StatusNotModified)
+		return false
+	}
+	return true
+}
+
+func matchS3ETag(values []string, etag string, weak bool) bool {
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "*" { // the object exists even when it has no ETag
+			return true
+		}
+		for etag != "" && v != "" {
+			tag, isWeak := strings.CutPrefix(v, "W/")
+			if rest, quoted := strings.CutPrefix(tag, `"`); quoted {
+				// A comma inside a quoted ETag is part of the tag.
+				var closed bool
+				tag, v, closed = strings.Cut(rest, `"`)
+				v = strings.TrimLeft(v, " \t")
+				if !closed || (v != "" && v[0] != ',') {
+					break
+				}
+				v = strings.TrimPrefix(v, ",")
+			} else {
+				tag, v, _ = strings.Cut(tag, ",")
+				tag = strings.TrimSpace(tag)
+			}
+			if tag == etag && (weak || !isWeak) {
+				return true
+			}
+			v = strings.TrimLeft(v, " \t")
+		}
+	}
+	return false
+}
+
 // HEAD /s3/<bucket-name>/<object-name> (TODO: s3.HdrMptCnt)
 // See: https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html
 func (t *target) headObjS3(w http.ResponseWriter, r *http.Request, items []string) {
